@@ -1,4 +1,11 @@
-import { createColumnHelper, flexRender, getCoreRowModel, useReactTable } from "@tanstack/react-table";
+import {
+  createColumnHelper,
+  flexRender,
+  getCoreRowModel,
+  useReactTable,
+  type RowSelectionState,
+  type Table,
+} from "@tanstack/react-table";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import clsx from "clsx";
 import {
@@ -17,7 +24,8 @@ import {
   UserPen,
   type LucideIcon,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { createPortal } from "react-dom";
 import * as submissions from "../../db/submissions";
 import type { DownloadStatus, Student, Submission, SubmissionStatus } from "../../db/types";
 import { validateGrade } from "../../lib/grade";
@@ -65,6 +73,15 @@ function metaOf(table: { options: { meta?: unknown } }): TableMeta {
 
 const columnHelper = createColumnHelper<TableRow>();
 const collator = new Intl.Collator("es", { sensitivity: "base" });
+
+// Clic en la fila alterna la seleccion. Los elementos interactivos y las celdas de accion la paran aqui.
+const stopRowToggle = (e: MouseEvent) => e.stopPropagation();
+const NO_ROW_TOGGLE_COLUMNS = new Set(["descarga", "acciones"]);
+
+// Orden por defecto de la tabla: apellidos y luego nombres. Lo usa tambien el modo evaluacion para congelar el orden.
+export function compareStudentNames(a: Student, b: Student): number {
+  return collator.compare(a.last_names, b.last_names) || collator.compare(a.first_names, b.first_names);
+}
 
 // Quita acentos y pasa a minusculas para que la busqueda no dependa de tildes.
 function normalizeText(s: string): string {
@@ -118,6 +135,14 @@ function DownloadCell({ submission }: { submission: Submission }) {
   );
 }
 
+// Parsea la nota escrita: vacio es null (sin nota). Devuelve ok false si esta fuera de la escala.
+function parseGradeDraft(draft: string, gradeMin: number, gradeMax: number): { ok: true; grade: number | null } | { ok: false } {
+  const trimmed = draft.trim().replace(",", ".");
+  if (trimmed === "") return { ok: true, grade: null };
+  const check = validateGrade(Number(trimmed), gradeMin, gradeMax);
+  return check.ok ? { ok: true, grade: check.value } : { ok: false };
+}
+
 interface EditSubmissionDialogProps {
   submission: Submission;
   studentName: string;
@@ -125,10 +150,12 @@ interface EditSubmissionDialogProps {
   gradeMax: number;
   onSave: SaveSubmission;
   onClose: () => void;
+  evalMode?: EvalModeProps;
 }
 
 // Edita los campos de una entrega. Solo se guardan los campos que cambiaron.
-function EditSubmissionDialog({ submission, studentName, gradeMin, gradeMax, onSave, onClose }: EditSubmissionDialogProps) {
+// Con `evalMode` muestra el progreso de la evaluacion y los botones Siguiente y Salir.
+function EditSubmissionDialog({ submission, studentName, gradeMin, gradeMax, onSave, onClose, evalMode }: EditSubmissionDialogProps) {
   const [repoDraft, setRepoDraft] = useState(submission.repo_url ?? "");
   const [statusDraft, setStatusDraft] = useState<SubmissionStatus>(submission.status);
   const [gradeDraft, setGradeDraft] = useState(submission.grade === null ? "" : String(submission.grade));
@@ -150,16 +177,12 @@ function EditSubmissionDialog({ submission, studentName, gradeMin, gradeMax, onS
       }
     }
 
-    const trimmedGrade = gradeDraft.trim().replace(",", ".");
-    let grade: number | null = null;
-    if (trimmedGrade !== "") {
-      const check = validateGrade(Number(trimmedGrade), gradeMin, gradeMax);
-      if (!check.ok) {
-        setGradeError(`Entre ${gradeMin} y ${gradeMax}`);
-        return;
-      }
-      grade = check.value;
+    const gradeParse = parseGradeDraft(gradeDraft, gradeMin, gradeMax);
+    if (!gradeParse.ok) {
+      setGradeError(`Entre ${gradeMin} y ${gradeMax}`);
+      return;
     }
+    const grade = gradeParse.grade;
 
     const comment = commentDraft.trim() || null;
     const repoChanged = repoUrl !== (submission.repo_url ?? null);
@@ -177,7 +200,8 @@ function EditSubmissionDialog({ submission, studentName, gradeMin, gradeMax, onS
     if (grade !== submission.grade) patch.grade = grade;
     if (comment !== (submission.comment ?? null)) patch.comment = comment;
 
-    onClose();
+    // En modo evaluacion Guardar no cierra el dialogo: el usuario sigue en la misma entrega hasta pulsar Siguiente.
+    if (!evalMode) onClose();
     if (Object.keys(patch).length === 0) return;
 
     const id = submission.id;
@@ -192,6 +216,11 @@ function EditSubmissionDialog({ submission, studentName, gradeMin, gradeMax, onS
   return (
     <Dialog open title={`Entrega de ${studentName}`} onClose={onClose}>
       <div className="flex flex-col gap-4">
+        {evalMode && (
+          <p className="text-sm text-muted tabular-nums">
+            Evaluando {evalMode.position} de {evalMode.total}
+          </p>
+        )}
         <div className="flex flex-col gap-1">
           <Field label="Repositorio">
             <Input
@@ -243,14 +272,237 @@ function EditSubmissionDialog({ submission, studentName, gradeMin, gradeMax, onS
           />
         </Field>
 
+        {evalMode ? (
+          <div className="flex justify-end gap-2">
+            <Button onClick={evalMode.onExit}>Salir del modo evaluacion</Button>
+            <Button onClick={evalMode.onNext}>Siguiente</Button>
+            <Button variant="primary" onClick={save}>
+              Guardar
+            </Button>
+          </div>
+        ) : (
+          <div className="flex justify-end gap-2">
+            <Button onClick={onClose}>Cancelar</Button>
+            <Button variant="primary" onClick={save}>
+              Guardar
+            </Button>
+          </div>
+        )}
+      </div>
+    </Dialog>
+  );
+}
+
+interface BulkGradeDialogProps {
+  count: number;
+  gradeMin: number;
+  gradeMax: number;
+  onConfirm: (grade: number | null) => Promise<void>;
+  onClose: () => void;
+}
+
+// Pone la misma nota a las entregas seleccionadas. Nota vacia quita la nota.
+function BulkGradeDialog({ count, gradeMin, gradeMax, onConfirm, onClose }: BulkGradeDialogProps) {
+  const [gradeDraft, setGradeDraft] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function save() {
+    setError(null);
+    const parsed = parseGradeDraft(gradeDraft, gradeMin, gradeMax);
+    if (!parsed.ok) {
+      setError(`Entre ${gradeMin} y ${gradeMax}`);
+      return;
+    }
+    setBusy(true);
+    try {
+      await onConfirm(parsed.grade);
+    } catch (err) {
+      setError(errorMessage(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open title="Poner nota" onClose={onClose}>
+      <div className="flex flex-col gap-4">
+        <p className="text-sm text-muted">
+          Se aplicara a {count} {count === 1 ? "entrega" : "entregas"}.
+        </p>
+
+        <div className="flex flex-col gap-1">
+          <Field label="Nota (vacia para quitarla)">
+            <Input
+              type="number"
+              min={gradeMin}
+              max={gradeMax}
+              step="any"
+              inputMode="decimal"
+              placeholder={`${gradeMin}-${gradeMax}`}
+              value={gradeDraft}
+              onChange={(e) => setGradeDraft(e.target.value)}
+              aria-invalid={error !== null}
+              className={clsx("text-right tabular-nums", error !== null && "border-danger")}
+            />
+          </Field>
+          {/* Linea de error siempre presente para que el dialogo no cambie de altura */}
+          <span className="min-h-4 text-xs text-danger">{error}</span>
+        </div>
+
         <div className="flex justify-end gap-2">
           <Button onClick={onClose}>Cancelar</Button>
-          <Button variant="primary" onClick={save}>
+          <Button variant="primary" onClick={() => void save()} disabled={busy}>
             Guardar
           </Button>
         </div>
       </div>
     </Dialog>
+  );
+}
+
+interface BulkStatusDialogProps {
+  count: number;
+  onConfirm: (status: SubmissionStatus) => Promise<void>;
+  onClose: () => void;
+}
+
+// Cambia el estado de las entregas seleccionadas. No aplica las reglas automaticas de EditSubmissionDialog.
+function BulkStatusDialog({ count, onConfirm, onClose }: BulkStatusDialogProps) {
+  const [statusDraft, setStatusDraft] = useState<SubmissionStatus>("pendiente");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function save() {
+    setError(null);
+    setBusy(true);
+    try {
+      await onConfirm(statusDraft);
+    } catch (err) {
+      setError(errorMessage(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open title="Cambiar estado" onClose={onClose}>
+      <div className="flex flex-col gap-4">
+        <p className="text-sm text-muted">
+          Se aplicara a {count} {count === 1 ? "entrega" : "entregas"}.
+        </p>
+
+        <div className="flex flex-col gap-1">
+          <Field label="Estado">
+            <Select value={statusDraft} onChange={(e) => setStatusDraft(e.target.value as SubmissionStatus)}>
+              {STATUS_ORDER.map((status) => (
+                <option key={status} value={status}>
+                  {STATUS_META[status].label}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          {/* Linea de error siempre presente para que el dialogo no cambie de altura */}
+          <span className="min-h-4 text-xs text-danger">{error}</span>
+        </div>
+
+        <div className="flex justify-end gap-2">
+          <Button onClick={onClose}>Cancelar</Button>
+          <Button variant="primary" onClick={() => void save()} disabled={busy}>
+            Guardar
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
+
+// Checkbox de cabecera: marca o desmarca solo las filas visibles (las que pasan busqueda y filtro).
+function SelectAllCheckbox({ table }: { table: Table<TableRow> }) {
+  const rows = table.getRowModel().rows;
+  const allSelected = rows.length > 0 && rows.every((row) => row.getIsSelected());
+
+  return (
+    <input
+      type="checkbox"
+      className="accent-accent"
+      checked={allSelected}
+      disabled={rows.length === 0}
+      onChange={(e) => {
+        const checked = e.target.checked;
+        table.setRowSelection((prev: RowSelectionState) => {
+          const next = { ...prev };
+          for (const row of rows) {
+            if (checked) next[row.id] = true;
+            else delete next[row.id];
+          }
+          return next;
+        });
+      }}
+      aria-label="Seleccionar todas las entregas visibles"
+    />
+  );
+}
+
+const MENU_GAP = 8;
+
+interface RowContextMenuProps {
+  x: number;
+  y: number;
+  count: number;
+  onGrade: () => void;
+  onStatus: () => void;
+  onClose: () => void;
+}
+
+// Menu flotante en la posicion del cursor, con el mismo estilo que Menu. Se cierra con clic fuera, Esc o al elegir una opcion.
+function RowContextMenu({ x, y, count, onGrade, onStatus, onClose }: RowContextMenuProps) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
+
+  // Se mide tras montar el panel (oculto) para que no salga fuera de la ventana.
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!panel) return;
+    const { offsetWidth: width, offsetHeight: height } = panel;
+    setCoords({
+      top: Math.max(MENU_GAP, Math.min(y, window.innerHeight - height - MENU_GAP)),
+      left: Math.max(MENU_GAP, Math.min(x, window.innerWidth - width - MENU_GAP)),
+    });
+  }, [x, y]);
+
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      if (panelRef.current?.contains(e.target as Node)) return;
+      onClose();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      onClose();
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("scroll", onClose, true);
+    window.addEventListener("resize", onClose);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("scroll", onClose, true);
+      window.removeEventListener("resize", onClose);
+    };
+  }, [onClose]);
+
+  return createPortal(
+    <div
+      ref={panelRef}
+      role="menu"
+      aria-label="Acciones sobre las entregas seleccionadas"
+      className="fixed z-[60] flex w-52 flex-col gap-0.5 rounded-md border border-line bg-surface p-1 shadow-sm"
+      style={{ top: coords?.top ?? 0, left: coords?.left ?? 0, visibility: coords ? "visible" : "hidden" }}
+    >
+      <MenuItem onClick={onGrade}>Poner nota ({count})</MenuItem>
+      <MenuItem onClick={onStatus}>Cambiar estado ({count})</MenuItem>
+    </div>,
+    document.body,
   );
 }
 
@@ -361,10 +613,14 @@ function ActionsCell({
   );
 }
 
+export type EvalModeProps = { submissionId: number; position: number; total: number; onNext: () => void; onExit: () => void };
+
 interface SubmissionsTableProps {
   rows: SubmissionRow[];
   gradeMin: number;
   gradeMax: number;
+  // Nota minima para aprobar (Subject.grade_pass). Solo la usan los filtros aprobados y suspensos.
+  gradePass: number;
   onSave: SaveSubmission;
   // Estudiantes que arrastran la asignatura de esta evaluacion.
   carrierIds: Set<number>;
@@ -376,12 +632,17 @@ interface SubmissionsTableProps {
   onPasteStudents: () => void;
   onAddStudent: () => void;
   onEditStudent: (student: Student) => void;
+  // Acciones masivas sobre las entregas seleccionadas. Tras exito se limpia la seleccion.
+  onBulkGrade: (ids: number[], grade: number | null) => Promise<void>;
+  onBulkStatus: (ids: number[], status: SubmissionStatus) => Promise<void>;
+  evalMode?: EvalModeProps;
 }
 
 export function SubmissionsTable({
   rows,
   gradeMin,
   gradeMax,
+  gradePass,
   carrierIds,
   onSave,
   downloading,
@@ -391,18 +652,25 @@ export function SubmissionsTable({
   onPasteStudents,
   onAddStudent,
   onEditStudent,
+  onBulkGrade,
+  onBulkStatus,
+  evalMode,
 }: SubmissionsTableProps) {
   const [query, setQuery] = useState("");
+  const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
+  const [bulkDialog, setBulkDialog] = useState<"grade" | "status" | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const closeContextMenu = useCallback(() => setContextMenu(null), []);
 
-  const sorted = useMemo(
-    () =>
-      [...rows].sort(
-        (a, b) =>
-          collator.compare(a.student.last_names, b.student.last_names) ||
-          collator.compare(a.student.first_names, b.student.first_names),
-      ),
-    [rows],
-  );
+  // La entrega en evaluacion se busca en todas las filas, no solo en las visibles por busqueda o filtro.
+  const evalRow = evalMode ? rows.find((row) => row.submission.id === evalMode.submissionId) : undefined;
+
+  const sorted = useMemo(() => [...rows].sort((a, b) => compareStudentNames(a.student, b.student)), [rows]);
+
+  // Si la entrega en evaluacion ya no existe, el modo queda sin dialogo: se sale del modo.
+  useEffect(() => {
+    if (evalMode && !evalRow) evalMode.onExit();
+  }, [evalMode, evalRow]);
 
   // `data` de la tabla debe ser estable: un array nuevo en cada render dispara el auto-reset de TanStack
   // y provoca un bucle de renders que congela la pantalla.
@@ -412,13 +680,28 @@ export function SubmissionsTable({
       .map((row, index) => ({ ...row, number: index + 1 }))
       .filter(
         (row) =>
-          matchesFilter(row.submission, filter) &&
+          matchesFilter(row.submission, filter, gradePass) &&
           (q === "" || normalizeText(`${row.student.first_names} ${row.student.last_names}`).includes(q)),
       );
-  }, [sorted, query, filter]);
+  }, [sorted, query, filter, gradePass]);
 
   const columns = useMemo(
     () => [
+      columnHelper.display({
+        id: "seleccion",
+        header: ({ table }) => <SelectAllCheckbox table={table} />,
+        size: 48,
+        cell: (info) => (
+          <input
+            type="checkbox"
+            className="accent-accent"
+            checked={info.row.getIsSelected()}
+            onChange={info.row.getToggleSelectedHandler()}
+            onClick={stopRowToggle}
+            aria-label={`Seleccionar entrega de ${info.row.original.student.first_names} ${info.row.original.student.last_names}`}
+          />
+        ),
+      }),
       columnHelper.accessor("number", {
         header: "#",
         size: 48,
@@ -438,7 +721,7 @@ export function SubmissionsTable({
               </span>
               {isCarrier && <Badge tone="danger">Arrastre</Badge>}
               {comment !== "" && (
-                <span title={comment} className="shrink-0">
+                <span title={comment} className="shrink-0" onClick={stopRowToggle}>
                   <MessageSquare size={12} aria-label="Tiene comentario" className="text-accent" />
                 </span>
               )}
@@ -498,24 +781,40 @@ export function SubmissionsTable({
     getCoreRowModel: getCoreRowModel(),
     autoResetAll: false,
     getRowId: (row) => String(row.submission.id),
+    state: { rowSelection },
+    onRowSelectionChange: setRowSelection,
     meta: { gradeMin, gradeMax, carrierIds, onSave, downloading, onDownload, onEditStudent } satisfies TableMeta,
   });
 
+  // Solo cuentan las filas que hay en la tabla (visibles), porque getSelectedRowModel recorre las filas actuales.
+  const selectedIds = table.getSelectedRowModel().rows.map((row) => row.original.submission.id);
+  const visibleRows = table.getRowModel().rows;
+  const allVisibleSelected = visibleRows.length > 0 && visibleRows.every((row) => row.getIsSelected());
+
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <div className="relative w-80 shrink-0">
+      <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <div className="relative min-w-0 max-w-xs flex-1">
             <Search size={14} aria-hidden="true" className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" />
             <Input
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setRowSelection({});
+              }}
               placeholder="Buscar estudiante"
               aria-label="Buscar estudiante"
               className="pl-8"
             />
           </div>
-          <Select value={filter} onChange={(e) => onFilterChange(e.target.value as FilterKey)} aria-label="Filtrar entregas" className="w-auto! shrink-0">
+          <Select
+            value={filter}
+            onChange={(e) => {
+              onFilterChange(e.target.value as FilterKey);
+              setRowSelection({});
+            }}
+            aria-label="Filtrar entregas" className="w-auto! shrink-0">
             {FILTERS.map((f) => (
               <option key={f.key} value={f.key}>
                 {f.label}
@@ -523,7 +822,23 @@ export function SubmissionsTable({
             ))}
           </Select>
         </div>
-        <div className="flex gap-2">
+        <div className="ml-auto flex shrink-0 flex-nowrap items-center gap-2">
+          <span className="whitespace-nowrap text-sm text-muted tabular-nums">{selectedIds.length} seleccionados</span>
+          <Button
+            disabled={visibleRows.length === 0}
+            onClick={() =>
+              setRowSelection((prev: RowSelectionState) => {
+                const next = { ...prev };
+                for (const row of visibleRows) {
+                  if (allVisibleSelected) delete next[row.id];
+                  else next[row.id] = true;
+                }
+                return next;
+              })
+            }
+          >
+            {allVisibleSelected ? "Deseleccionar todos" : "Seleccionar todos"}
+          </Button>
           <Button onClick={onPasteStudents}>Pegar lista</Button>
           <Button variant="primary" onClick={onAddStudent}>
             + Estudiante
@@ -546,9 +861,23 @@ export function SubmissionsTable({
           </thead>
           <tbody>
             {table.getRowModel().rows.map((row) => (
-              <tr key={row.id} className="h-10 border-t border-line hover:bg-hover">
+              <tr
+                key={row.id}
+                className={clsx("h-10 cursor-pointer border-t border-line hover:bg-hover", row.getIsSelected() && "bg-hover")}
+                onClick={() => row.toggleSelected()}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  // Si la fila no estaba seleccionada, el menu actua solo sobre ella. Si lo estaba, sobre la seleccion actual.
+                  if (!row.getIsSelected()) setRowSelection({ [row.id]: true });
+                  setContextMenu({ x: e.clientX, y: e.clientY });
+                }}
+              >
                 {row.getVisibleCells().map((cell) => (
-                  <td key={cell.id} className="px-3 align-middle">
+                  <td
+                    key={cell.id}
+                    className="px-3 align-middle"
+                    onClick={NO_ROW_TOGGLE_COLUMNS.has(cell.column.id) ? stopRowToggle : undefined}
+                  >
                     {flexRender(cell.column.columnDef.cell, cell.getContext())}
                   </td>
                 ))}
@@ -564,6 +893,59 @@ export function SubmissionsTable({
           </tbody>
         </table>
       </div>
+
+      {bulkDialog === "grade" && (
+        <BulkGradeDialog
+          count={selectedIds.length}
+          gradeMin={gradeMin}
+          gradeMax={gradeMax}
+          onConfirm={async (grade) => {
+            await onBulkGrade(selectedIds, grade);
+            setRowSelection({});
+            setBulkDialog(null);
+          }}
+          onClose={() => setBulkDialog(null)}
+        />
+      )}
+      {bulkDialog === "status" && (
+        <BulkStatusDialog
+          count={selectedIds.length}
+          onConfirm={async (status) => {
+            await onBulkStatus(selectedIds, status);
+            setRowSelection({});
+            setBulkDialog(null);
+          }}
+          onClose={() => setBulkDialog(null)}
+        />
+      )}
+      {contextMenu && (
+        <RowContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          count={selectedIds.length}
+          onGrade={() => {
+            closeContextMenu();
+            setBulkDialog("grade");
+          }}
+          onStatus={() => {
+            closeContextMenu();
+            setBulkDialog("status");
+          }}
+          onClose={closeContextMenu}
+        />
+      )}
+      {evalMode && evalRow && (
+        <EditSubmissionDialog
+          key={evalRow.submission.id}
+          submission={evalRow.submission}
+          studentName={`${evalRow.student.first_names} ${evalRow.student.last_names}`}
+          gradeMin={gradeMin}
+          gradeMax={gradeMax}
+          onSave={onSave}
+          onClose={evalMode.onExit}
+          evalMode={evalMode}
+        />
+      )}
     </div>
   );
 }

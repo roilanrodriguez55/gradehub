@@ -14,6 +14,8 @@ export interface ReportInput {
   subjectName: string;
   // Nota maxima de la escala de la asignatura (Subject.grade_max).
   gradeMax: number;
+  // Nota minima para aprobar (Subject.grade_pass). La usan los filtros aprobados y suspensos.
+  gradePass: number;
   groupName: string;
   groupPeriod: string | null;
   teacherName?: string | null;
@@ -107,7 +109,9 @@ export function buildReportData(input: ReportInput, options: ReportOptions): Rep
     const entregado = DELIVERED_STATUSES.has(estado);
     const arrastre = carrierIds.has(student.id);
     // Sin entrega registrada cuenta como pendiente, y solo cumple el filtro "pendientes".
-    const cumple = submission ? matchesFilter(submission, options.filter) : options.filter === "pendientes";
+    const cumple = submission
+      ? matchesFilter(submission, options.filter, input.gradePass)
+      : options.filter === "pendientes";
     if (filtered && !cumple) continue;
     total++;
     if (variante === "estado" || entregado) {

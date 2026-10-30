@@ -63,6 +63,7 @@ function reportInput(source: ReportSource): ReportInput {
     evaluation: source.evaluation,
     subjectName: source.subjectName,
     gradeMax: source.gradeMax,
+    gradePass: source.subject.grade_pass,
     groupName: source.group.name,
     groupPeriod: [source.course?.name, `${source.group.semester === 1 ? "1er" : "2do"} semestre`].filter(Boolean).join(", "),
     teacherName: source.teacherName,

@@ -2,6 +2,14 @@
 
 Formato basado en Keep a Changelog y versionado semantico (https://semver.org/lang/es/).
 
+## [0.9.0] - 2026-10-30
+
+### Added
+- Seleccion multiple en las entregas con acciones masivas: poner la misma nota y cambiar el estado
+- Modo evaluacion: edita uno a uno los estudiantes que entregaron y no tienen nota, con Siguiente y Salir
+- Filtros Aprobados y Suspensos en el selector de estado, tambien disponibles en el informe PDF
+- Nota minima para aprobar por asignatura, debajo del rango de notas (por defecto 3)
+
 ## [0.8.0] - 2026-10-29
 
 ### Added

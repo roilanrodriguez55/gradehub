@@ -53,9 +53,40 @@ export async function setGrade(id: number, grade: number | null): Promise<void> 
   await db.execute("UPDATE submissions SET grade = ? WHERE id = ?", [value, id]);
 }
 
+// Valida la nota una sola vez contra la escala de la evaluacion de los ids (todos pertenecen a la misma).
+export async function setGradeMany(ids: number[], grade: number | null): Promise<void> {
+  if (ids.length === 0) return;
+  const db = await getDb();
+  let value: number | null = null;
+  if (grade !== null) {
+    const rows = await db.select<{ grade_min: number; grade_max: number }[]>(
+      `SELECT sj.grade_min, sj.grade_max FROM submissions sub
+       JOIN evaluations e ON e.id = sub.evaluation_id
+       JOIN group_subjects gs ON gs.id = e.group_subject_id
+       JOIN subjects sj ON sj.id = gs.subject_id
+       WHERE sub.id = ?`,
+      [ids[0]],
+    );
+    if (rows.length === 0) throw new Error(`Entrega ${ids[0]} no existe`);
+    const { grade_min: min, grade_max: max } = rows[0];
+    const check = validateGrade(grade, min, max);
+    if (!check.ok) throw new Error(`La nota debe estar entre ${min} y ${max}`);
+    value = check.value;
+  }
+  const marks = ids.map(() => "?").join(", ");
+  await db.execute(`UPDATE submissions SET grade = ? WHERE id IN (${marks})`, [value, ...ids]);
+}
+
 export async function setStatus(id: number, status: SubmissionStatus): Promise<void> {
   const db = await getDb();
   await db.execute("UPDATE submissions SET status = ? WHERE id = ?", [status, id]);
+}
+
+export async function setStatusMany(ids: number[], status: SubmissionStatus): Promise<void> {
+  if (ids.length === 0) return;
+  const db = await getDb();
+  const marks = ids.map(() => "?").join(", ");
+  await db.execute(`UPDATE submissions SET status = ? WHERE id IN (${marks})`, [status, ...ids]);
 }
 
 export async function setDownloading(id: number): Promise<void> {

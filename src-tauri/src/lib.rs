@@ -63,6 +63,12 @@ pub fn run() {
                         description: "group_grade_modality",
                         sql: include_str!("../migrations/006_group_grade_modality.sql"),
                         kind: MigrationKind::Up,
+                    },
+                    Migration {
+                        version: 7,
+                        description: "subject_grade_pass",
+                        sql: include_str!("../migrations/007_subject_grade_pass.sql"),
+                        kind: MigrationKind::Up,
                     }],
                 )
                 .build(),

@@ -41,6 +41,7 @@ export interface Subject {
   name: string;
   grade_min: number;
   grade_max: number;
+  grade_pass: number;
   created_at: string;
 }
 

@@ -1,10 +1,11 @@
 import { getDb, insertRow, updateRow } from "./client";
 import * as settings from "./settings";
-import { scaleError } from "../lib/grade";
+import { passError, scaleError } from "../lib/grade";
 import type { Subject } from "./types";
 
 const FALLBACK_GRADE_MIN = 2;
 const FALLBACK_GRADE_MAX = 5;
+const DEFAULT_GRADE_PASS = 3;
 
 export async function list(): Promise<Subject[]> {
   const db = await getDb();
@@ -36,9 +37,11 @@ export async function create(input: { name: string; grade_min?: number; grade_ma
       : await defaultScale();
   const error = scaleError(scale.min, scale.max);
   if (error !== null) throw new Error(error);
+  // Nota para aprobar por defecto: 3, acotada a la escala si la escala no la incluye.
+  const pass = Math.min(Math.max(DEFAULT_GRADE_PASS, scale.min), scale.max);
   const id = await insertRow(
-    "INSERT INTO subjects (name, grade_min, grade_max) VALUES (?, ?, ?)",
-    [input.name, scale.min, scale.max],
+    "INSERT INTO subjects (name, grade_min, grade_max, grade_pass) VALUES (?, ?, ?, ?)",
+    [input.name, scale.min, scale.max, pass],
   );
   const subject = await get(id);
   if (!subject) throw new Error(`Materia ${id} no encontrada tras insertar`);
@@ -46,8 +49,8 @@ export async function create(input: { name: string; grade_min?: number; grade_ma
 }
 
 // Cambia la escala de la asignatura para todos sus grupos. Falla si alguna nota guardada quedaria fuera.
-export async function updateScale(id: number, min: number, max: number): Promise<void> {
-  const error = scaleError(min, max);
+export async function updateScale(id: number, min: number, max: number, pass: number): Promise<void> {
+  const error = scaleError(min, max) ?? passError(min, max, pass);
   if (error !== null) throw new Error(error);
   const db = await getDb();
   const rows = await db.select<{ n: number }[]>(
@@ -62,7 +65,7 @@ export async function updateScale(id: number, min: number, max: number): Promise
     const notes = outside === 1 ? "1 nota queda" : `${outside} notas quedan`;
     throw new Error(`${notes} fuera de la escala ${min}-${max}. Corrigelas antes de cambiarla.`);
   }
-  await db.execute("UPDATE subjects SET grade_min = ?, grade_max = ? WHERE id = ?", [min, max, id]);
+  await db.execute("UPDATE subjects SET grade_min = ?, grade_max = ?, grade_pass = ? WHERE id = ?", [min, max, pass, id]);
 }
 
 export async function update(id: number, fields: Partial<Pick<Subject, "name">>): Promise<void> {

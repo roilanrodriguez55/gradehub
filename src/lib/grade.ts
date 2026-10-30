@@ -23,3 +23,10 @@ export function scaleError(min: number, max: number): string | null {
   if (min >= max) return "El minimo debe ser menor que el maximo";
   return null;
 }
+
+// Devuelve el motivo si la nota minima para aprobar cae fuera de la escala, o null si es valida.
+export function passError(min: number, max: number, pass: number): string | null {
+  if (!Number.isFinite(pass)) return "La nota minima para aprobar debe ser un numero";
+  if (pass < min || pass > max) return `La nota minima para aprobar debe estar entre ${min} y ${max}`;
+  return null;
+}

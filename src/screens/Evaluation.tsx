@@ -1,12 +1,18 @@
 import { openPath } from "@tauri-apps/plugin-opener";
-import { Download, FileText, FolderOpen, Pencil, Trash2, Users } from "lucide-react";
+import { ClipboardCheck, Download, FileText, FolderOpen, Pencil, Trash2, Users } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { EvaluationFormDialog } from "../components/dialogs/EvaluationFormDialog";
 import { PasteStudentsDialog } from "../components/dialogs/PasteStudentsDialog";
 import { StudentFormDialog } from "../components/dialogs/StudentFormDialog";
 import PdfPreviewScreen from "../components/pdf/PdfPreviewScreen";
-import { SubmissionsTable, type SaveSubmission, type SubmissionRow } from "../components/evaluation/SubmissionsTable";
+import {
+  SubmissionsTable,
+  compareStudentNames,
+  type EvalModeProps,
+  type SaveSubmission,
+  type SubmissionRow,
+} from "../components/evaluation/SubmissionsTable";
 import { Button } from "../components/ui/Button";
 import { ConfirmDialog } from "../components/ui/ConfirmDialog";
 import { LoadError } from "../components/ui/LoadError";
@@ -19,7 +25,15 @@ import * as groups from "../db/groups";
 import * as students from "../db/students";
 import * as subjects from "../db/subjects";
 import * as submissions from "../db/submissions";
-import type { Evaluation as EvaluationRecord, Group, GroupSubject, Student, Submission, Subject } from "../db/types";
+import type {
+  Evaluation as EvaluationRecord,
+  Group,
+  GroupSubject,
+  Student,
+  Submission,
+  SubmissionStatus,
+  Subject,
+} from "../db/types";
 import { checkGit } from "../lib/git";
 import {
   downloadMany,
@@ -32,7 +46,7 @@ import {
 import { formatDueDate } from "../lib/dueDate";
 import { errorMessage } from "../lib/errorMessage";
 import type { FilterKey } from "../lib/submissionFilter";
-import { isDelivered } from "../lib/submissionStatus";
+import { isDelivered, isEvaluable } from "../lib/submissionStatus";
 import { useLoadState } from "../lib/useLoad";
 
 interface EvaluationPage {
@@ -113,6 +127,9 @@ export default function Evaluation() {
   );
   // Cambios aplicados de forma optimista hasta que llega la recarga de datos.
   const [patches, setPatches] = useState<Record<number, Partial<Submission>>>({});
+  // Modo evaluacion: ids de las entregas evaluables congelados al iniciar, y la posicion actual.
+  const [evalIds, setEvalIds] = useState<number[] | null>(null);
+  const [evalIndex, setEvalIndex] = useState(0);
 
   useEffect(() => {
     setPatches({});
@@ -141,6 +158,29 @@ export default function Evaluation() {
       }
     },
     [refresh, toast],
+  );
+
+  // Calificacion y estado en lote. Los errores se propagan para que el dialogo los muestre.
+  const saveBulkGrade = useCallback(
+    async (ids: number[], grade: number | null) => {
+      try {
+        await submissions.setGradeMany(ids, grade);
+      } finally {
+        refresh();
+      }
+    },
+    [refresh],
+  );
+
+  const saveBulkStatus = useCallback(
+    async (ids: number[], status: SubmissionStatus) => {
+      try {
+        await submissions.setStatusMany(ids, status);
+      } finally {
+        refresh();
+      }
+    },
+    [refresh],
   );
 
   const rows = useMemo<SubmissionRow[]>(
@@ -184,6 +224,34 @@ export default function Evaluation() {
   const withLink = rows.filter((r) => r.submission.repo_url !== null);
   const downloaded = withLink.filter((r) => r.submission.download_status === "ok").length;
   const graded = rows.filter((r) => isDelivered(r.submission) && r.submission.grade !== null).length;
+  const evaluableCount = rows.filter((r) => isEvaluable(r.submission)).length;
+
+  function startEvalMode() {
+    setEvalIds(
+      rows
+        .filter((r) => isEvaluable(r.submission))
+        .sort((a, b) => compareStudentNames(a.student, b.student))
+        .map((r) => r.submission.id),
+    );
+    setEvalIndex(0);
+  }
+
+  function evalNext() {
+    if (evalIds === null) return;
+    if (evalIndex + 1 >= evalIds.length) setEvalIds(null);
+    else setEvalIndex(evalIndex + 1);
+  }
+
+  const evalMode: EvalModeProps | undefined =
+    evalIds === null
+      ? undefined
+      : {
+          submissionId: evalIds[evalIndex],
+          position: evalIndex + 1,
+          total: evalIds.length,
+          onNext: evalNext,
+          onExit: () => setEvalIds(null),
+        };
 
   // Descarga las filas indicadas (con repositorio). Sirve para "Descargar todos" y para una fila.
   async function runDownloads(targets: SubmissionRow[]) {
@@ -272,6 +340,10 @@ export default function Evaluation() {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
+          <Button onClick={startEvalMode} disabled={evaluableCount === 0}>
+            <ClipboardCheck size={14} />
+            Modo evaluacion
+          </Button>
           <Button
             onClick={() => void openEvaluationFolder()}
             disabled={!topicStatus?.exists}
@@ -364,8 +436,12 @@ export default function Evaluation() {
             rows={rows}
             gradeMin={subject.grade_min}
             gradeMax={subject.grade_max}
+            gradePass={subject.grade_pass}
             carrierIds={page.carrierIds}
             onSave={saveSubmission}
+            onBulkGrade={saveBulkGrade}
+            onBulkStatus={saveBulkStatus}
+            evalMode={evalMode}
             downloading={downloading !== null}
             onDownload={(row) => runDownloads([row])}
             filter={filter}

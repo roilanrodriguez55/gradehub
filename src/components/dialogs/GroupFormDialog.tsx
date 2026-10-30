@@ -44,7 +44,12 @@ export function GroupFormDialog({ group, subjects: chips = [], onClose, onCreate
     Object.fromEntries(
       chips.map((c) => [
         c.linkId,
-        { min: String(c.subject.grade_min), max: String(c.subject.grade_max), folder: c.downloadFolder },
+        {
+          min: String(c.subject.grade_min),
+          max: String(c.subject.grade_max),
+          pass: String(c.subject.grade_pass),
+          folder: c.downloadFolder,
+        },
       ]),
     ),
   );
@@ -68,8 +73,9 @@ export function GroupFormDialog({ group, subjects: chips = [], onClose, onCreate
       const draft = drafts[chip.linkId];
       const min = Number(draft.min);
       const max = Number(draft.max);
-      if (min !== chip.subject.grade_min || max !== chip.subject.grade_max) {
-        await subjects.updateScale(chip.subject.id, min, max);
+      const pass = Number(draft.pass);
+      if (min !== chip.subject.grade_min || max !== chip.subject.grade_max || pass !== chip.subject.grade_pass) {
+        await subjects.updateScale(chip.subject.id, min, max, pass);
       }
       if (draft.folder !== chip.downloadFolder) {
         await groupSubjects.setDownloadFolder(chip.linkId, draft.folder);

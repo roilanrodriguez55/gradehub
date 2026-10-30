@@ -1,6 +1,6 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Subject } from "../../db/types";
-import { scaleError } from "../../lib/grade";
+import { passError, scaleError } from "../../lib/grade";
 import { errorMessage } from "../../lib/errorMessage";
 import { Button } from "../ui/Button";
 import { Field } from "../ui/Field";
@@ -10,12 +10,15 @@ import { useToast } from "../ui/useToast";
 export interface SubjectDraft {
   min: string;
   max: string;
+  pass: string;
   folder: string | null;
 }
 
 export function subjectScaleError(draft: SubjectDraft): string | null {
-  if (draft.min === "" || draft.max === "") return "Escala incompleta";
-  return scaleError(Number(draft.min), Number(draft.max));
+  if (draft.min === "" || draft.max === "" || draft.pass === "") return "Escala incompleta";
+  const min = Number(draft.min);
+  const max = Number(draft.max);
+  return scaleError(min, max) ?? passError(min, max, Number(draft.pass));
 }
 
 interface SubjectSettingsFieldsProps {
@@ -65,6 +68,15 @@ export function SubjectSettingsFields({ subject, groupName, draft, disabled, onC
           />
         </Field>
       </div>
+      <Field label="Nota minima para aprobar">
+        <Input
+          type="number"
+          step="any"
+          value={draft.pass}
+          onChange={(e) => onChange({ ...draft, pass: e.target.value })}
+        />
+      </Field>
+      <p className="-mt-1 text-xs text-muted">Menor que esta nota es suspenso.</p>
       <p className="-mt-1 text-xs text-muted">Escala de nota: se aplica a todas las evaluaciones de la asignatura en todos los grupos.</p>
       {error !== null && draft.min !== "" && draft.max !== "" && <p className="text-sm text-danger">{error}</p>}
       <div className="flex flex-col gap-2">
