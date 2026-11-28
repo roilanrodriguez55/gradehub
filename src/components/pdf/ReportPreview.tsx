@@ -37,9 +37,9 @@ function formatNumber(n: number): string {
 }
 
 function formatNota(row: ReportRow): string {
-  return row.nota === null
-    ? "-"
-    : `${formatNumber(row.nota)} / ${formatNumber(row.notaMax)}`;
+  if (row.nota !== null) return `${formatNumber(row.nota)} / ${formatNumber(row.notaMax)}`;
+  // Con filtros personalizados la tabla mezcla entregas con pendientes: sin nota, se muestra el estado.
+  return row.estado === "entregado" || row.estado === "tardia" ? "-" : ESTADO_LABEL[row.estado];
 }
 
 // Convierte la fecha guardada (YYYY-MM-DD) a dd/mm/yyyy. Cualquier otro texto se muestra tal cual.

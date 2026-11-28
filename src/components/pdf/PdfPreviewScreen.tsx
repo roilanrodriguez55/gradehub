@@ -15,7 +15,7 @@ import type { Course, Evaluation, Group, GroupSubject, Student, Submission, Subj
 import { resolveSubjectFolder } from "../../lib/download";
 import { errorMessage } from "../../lib/errorMessage";
 import { sanitizeFolderName } from "../../lib/folderName";
-import { FILTERS, type FilterKey } from "../../lib/submissionFilter";
+import { FILTERS, shortcutOf, type FilterKey, type SubmissionFilters } from "../../lib/submissionFilter";
 import { useLoadState } from "../../lib/useLoad";
 import {
   buildReportData,
@@ -34,8 +34,8 @@ import ReportPreview from "./ReportPreview";
 interface Props {
   evaluationId: number;
   open: boolean;
-  // Filtro activo en la tabla de entregas. El PDF siempre aplica este filtro.
-  filter: FilterKey;
+  // Filtros activos en la tabla de entregas. El PDF siempre aplica estos filtros.
+  filters: SubmissionFilters;
   onClose: () => void;
 }
 
@@ -44,6 +44,7 @@ interface ReportSource {
   subject: Subject;
   link: GroupSubject;
   subjectName: string;
+  gradeMin: number;
   gradeMax: number;
   group: Group;
   course: Course | null;
@@ -53,15 +54,18 @@ interface ReportSource {
   carrierIds: Set<number>;
 }
 
-// Nombre del PDF. Con un filtro distinto de "todos" se agrega su clave (ej. Notas_Tema_entregados.pdf).
-function pdfFileName(folderName: string, filter: FilterKey): string {
-  return filter === "todos" ? `Notas_${folderName}.pdf` : `Notas_${folderName}_${filter}.pdf`;
+// Nombre del PDF. Con un atajo distinto de "todos" se agrega su clave (ej. Notas_Tema_entregados.pdf).
+// Los filtros personalizados usan "_personalizado" para no sobrescribir el PDF de "todos".
+function pdfFileName(folderName: string, shortcut: FilterKey | null): string {
+  if (shortcut === null) return `Notas_${folderName}_personalizado.pdf`;
+  return shortcut === "todos" ? `Notas_${folderName}.pdf` : `Notas_${folderName}_${shortcut}.pdf`;
 }
 
 function reportInput(source: ReportSource): ReportInput {
   return {
     evaluation: source.evaluation,
     subjectName: source.subjectName,
+    gradeMin: source.gradeMin,
     gradeMax: source.gradeMax,
     gradePass: source.subject.grade_pass,
     groupName: source.group.name,
@@ -106,6 +110,7 @@ async function loadSource(evaluationId: number): Promise<ReportSource> {
     subject,
     link,
     subjectName: subject.name,
+    gradeMin: subject.grade_min,
     gradeMax: subject.grade_max,
     group,
     course,
@@ -118,7 +123,7 @@ async function loadSource(evaluationId: number): Promise<ReportSource> {
 
 // Vista previa a pantalla completa. Aplica el filtro de la tabla de entregas.
 // Va por encima de los dialogos (z-50) y debajo de los toasts (z-60).
-export default function PdfPreviewScreen({ evaluationId, open: isOpen, filter, onClose }: Props) {
+export default function PdfPreviewScreen({ evaluationId, open: isOpen, filters, onClose }: Props) {
   const toast = useToast();
   const sourceState = useLoadState(
     () => (isOpen ? loadSource(evaluationId) : Promise.resolve(null)),
@@ -138,11 +143,14 @@ export default function PdfPreviewScreen({ evaluationId, open: isOpen, filter, o
   const folderName = sanitizeFolderName(topic);
   const folder =
     source && chosen?.linkId === source.link.id ? chosen.path : (source?.link.download_folder ?? null);
-  const filterLabel = FILTERS.find((f) => f.key === filter)?.label ?? "Todos";
+  // Sin datos de la evaluacion todavia, se trata como "todos".
+  const shortcut = source ? shortcutOf(filters, source.subject.grade_pass) : "todos";
+  const filterLabel =
+    shortcut === null ? "Filtro personalizado" : (FILTERS.find((f) => f.key === shortcut)?.label ?? "Todos");
 
   const reportOptions = useMemo<ReportOptions>(
-    () => ({ includeComments, includeNotDelivered, sortBy, filter }),
-    [includeComments, includeNotDelivered, sortBy, filter],
+    () => ({ includeComments, includeNotDelivered, sortBy, filters }),
+    [includeComments, includeNotDelivered, sortBy, filters],
   );
   const reportData = useMemo(
     () => (source ? buildReportData(reportInput(source), reportOptions) : null),
@@ -158,7 +166,7 @@ export default function PdfPreviewScreen({ evaluationId, open: isOpen, filter, o
       return;
     }
     join(folder, folderName)
-      .then((dir) => join(dir, pdfFileName(folderName, filter)))
+      .then((dir) => join(dir, pdfFileName(folderName, shortcut)))
       .then((file) => {
         if (!cancelled) setDestination(file);
       })
@@ -168,7 +176,7 @@ export default function PdfPreviewScreen({ evaluationId, open: isOpen, filter, o
     return () => {
       cancelled = true;
     };
-  }, [folder, folderName, filter]);
+  }, [folder, folderName, shortcut]);
 
   // Captura en fase de captura: Escape cierra solo esta capa y no llega al dialogo de debajo.
   useEffect(() => {
@@ -199,7 +207,7 @@ export default function PdfPreviewScreen({ evaluationId, open: isOpen, filter, o
       const dir = await join(base, folderName);
       const blob = await renderPdf(source, reportOptions);
       await mkdir(dir, { recursive: true });
-      const file = await join(dir, pdfFileName(folderName, filter));
+      const file = await join(dir, pdfFileName(folderName, shortcut));
       await writeFile(file, new Uint8Array(await blob.arrayBuffer()));
       toast.show(
         `PDF guardado en ${file}`,
@@ -239,8 +247,8 @@ export default function PdfPreviewScreen({ evaluationId, open: isOpen, filter, o
             <input
               type="checkbox"
               className="accent-accent disabled:opacity-50"
-              checked={filter === "todos" && includeNotDelivered}
-              disabled={filter !== "todos"}
+              checked={shortcut === "todos" && includeNotDelivered}
+              disabled={shortcut !== "todos"}
               onChange={(e) => setIncludeNotDelivered(e.target.checked)}
             />
             Incluir no entregados
@@ -248,7 +256,7 @@ export default function PdfPreviewScreen({ evaluationId, open: isOpen, filter, o
           <Field label="Orden">
             <Select
               value={sortBy}
-              disabled={ESTADO_FILTERS.has(filter)}
+              disabled={shortcut !== null && ESTADO_FILTERS.has(shortcut)}
               onChange={(e) => setSortBy(e.target.value as SortBy)}
             >
               <option value="alfabetico">Alfabético</option>

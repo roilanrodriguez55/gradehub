@@ -1,5 +1,6 @@
 import { getDb } from "./client";
 import { validateGrade } from "../lib/grade";
+import type { GradeChange } from "../lib/bulkGrades";
 import { normalizeGithubUrl } from "../lib/repoUrl";
 import type { DownloadStatus, Submission, SubmissionStatus } from "./types";
 
@@ -127,4 +128,45 @@ export async function setDownloadResult(
 export async function setComment(id: number, comment: string | null): Promise<void> {
   const db = await getDb();
   await db.execute("UPDATE submissions SET comment = ? WHERE id = ?", [comment, id]);
+}
+
+// Aplica varios cambios de nota/comentario de forma atomica (R19). Sirve tambien para deshacer:
+// pasar los mismos cambios con prev y new intercambiados.
+// Valida cada nota contra la escala real de su asignatura y, si alguna falla, no escribe nada.
+// El plugin SQL usa un pool de conexiones, asi que BEGIN/COMMIT por execute no es fiable:
+// se hace en UNA sola sentencia UPDATE (atomica en SQLite) con los datos en un JSON.
+export async function applyChanges(changes: GradeChange[]): Promise<void> {
+  if (changes.length === 0) return;
+  const db = await getDb();
+  const ids = changes.map((c) => c.id);
+  const marks = ids.map(() => "?").join(", ");
+  const scales = await db.select<{ id: number; grade_min: number; grade_max: number }[]>(
+    `SELECT sub.id, sj.grade_min, sj.grade_max FROM submissions sub
+     JOIN evaluations e ON e.id = sub.evaluation_id
+     JOIN group_subjects gs ON gs.id = e.group_subject_id
+     JOIN subjects sj ON sj.id = gs.subject_id
+     WHERE sub.id IN (${marks})`,
+    ids,
+  );
+  const byId = new Map(scales.map((r) => [r.id, r]));
+  const payload: { id: number; grade: number | null; comment: string | null }[] = [];
+  for (const c of changes) {
+    const scale = byId.get(c.id);
+    if (!scale) throw new Error(`Entrega ${c.id} no existe`);
+    let grade: number | null = null;
+    if (c.newGrade !== null) {
+      const check = validateGrade(c.newGrade, scale.grade_min, scale.grade_max);
+      if (!check.ok) throw new Error(`La nota debe estar entre ${scale.grade_min} y ${scale.grade_max}`);
+      grade = check.value;
+    }
+    payload.push({ id: c.id, grade, comment: c.newComment });
+  }
+  const json = JSON.stringify(payload);
+  const pick = (field: string) =>
+    `(SELECT json_extract(j.value, '$.${field}') FROM json_each(?) j WHERE json_extract(j.value, '$.id') = submissions.id)`;
+  await db.execute(
+    `UPDATE submissions SET grade = ${pick("grade")}, comment = ${pick("comment")}
+     WHERE id IN (SELECT json_extract(value, '$.id') FROM json_each(?))`,
+    [json, json, json],
+  );
 }

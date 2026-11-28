@@ -2,6 +2,16 @@
 
 Formato basado en Keep a Changelog y versionado semantico (https://semver.org/lang/es/).
 
+## [0.10.0] - 2026-11-28
+
+### Added
+- Panel Filtros en la evaluacion: rango de nota, Sin nota, Por revisar, Entregado sin repo, descarga, comentario, estados y Resultado (Aprobados o Suspensos), con chips y Limpiar todo
+- Acciones en masa: seleccionar todos, sumar o restar puntos, penalizar tardias, nota minima o limite, comentario en masa, deshacer e importar notas desde CSV
+
+### Changed
+- El selector de estado se reemplaza por el panel Filtros
+- El PDF usa los filtros completos; con filtros personalizados se guarda como Notas_<tema>_personalizado.pdf
+
 ## [0.9.0] - 2026-10-30
 
 ### Added

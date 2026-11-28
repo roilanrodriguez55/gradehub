@@ -26,6 +26,7 @@
     "sql:allow-load",
     "dialog:default",
     "fs:default",
+    "fs:allow-read-text-file",
     {
       "identifier": "fs:allow-write-file",
       "allow": [

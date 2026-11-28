@@ -45,8 +45,9 @@ import {
 } from "../lib/download";
 import { formatDueDate } from "../lib/dueDate";
 import { errorMessage } from "../lib/errorMessage";
-import type { FilterKey } from "../lib/submissionFilter";
+import { defaultFilters, type SubmissionFilters } from "../lib/submissionFilter";
 import { isDelivered, isEvaluable } from "../lib/submissionStatus";
+import { invertChanges, type GradeChange } from "../lib/bulkGrades";
 import { useLoadState } from "../lib/useLoad";
 
 interface EvaluationPage {
@@ -117,8 +118,8 @@ export default function Evaluation() {
   const [addingStudent, setAddingStudent] = useState(false);
   const [editingStudent, setEditingStudent] = useState<Student | null>(null);
   const [pasting, setPasting] = useState(false);
-  // Filtro de la tabla de entregas. Tambien es el filtro inicial del PDF.
-  const [filter, setFilter] = useState<FilterKey>("todos");
+  // Filtros de la tabla de entregas (atajo o personalizados).
+  const [filters, setFilters] = useState<SubmissionFilters>(defaultFilters);
   const [busy, setBusy] = useState(false);
   // Progreso de la descarga en curso (una a la vez). Si la pantalla se monta con una descarga activa,
   // el progreso se ve como indeterminado hasta que cambian los datos. La guardia real vive en download.ts.
@@ -141,8 +142,11 @@ export default function Evaluation() {
     else setDownloading(null);
   }, [evaluationId, version]);
 
+  // Ultimos cambios en masa (nota y comentario), para deshacerlos. Cualquier otra escritura los invalida.
+  const [lastBulk, setLastBulk] = useState<GradeChange[] | null>(null);
   const saveSubmission: SaveSubmission = useCallback(
     async (submissionId, patch, write) => {
+      setLastBulk(null);
       setPatches((prev) => ({ ...prev, [submissionId]: { ...prev[submissionId], ...patch } }));
       try {
         await write();
@@ -163,6 +167,7 @@ export default function Evaluation() {
   // Calificacion y estado en lote. Los errores se propagan para que el dialogo los muestre.
   const saveBulkGrade = useCallback(
     async (ids: number[], grade: number | null) => {
+      setLastBulk(null);
       try {
         await submissions.setGradeMany(ids, grade);
       } finally {
@@ -172,8 +177,39 @@ export default function Evaluation() {
     [refresh],
   );
 
+  // Al cambiar de evaluacion se reinician los filtros y el ultimo cambio en masa deshacible.
+  useEffect(() => {
+    setLastBulk(null);
+    setFilters(defaultFilters);
+  }, [evaluationId]);
+  const applyBulkChanges = useCallback(
+    async (changes: GradeChange[]) => {
+      try {
+        await submissions.applyChanges(changes);
+        setLastBulk(changes);
+      } finally {
+        refresh();
+      }
+    },
+    [refresh],
+  );
+  // Si la reversa falla (por ejemplo, la escala cambio), se muestra el error y lastBulk se conserva.
+  const undoBulk = useCallback(async () => {
+    if (!lastBulk) return;
+    try {
+      await submissions.applyChanges(invertChanges(lastBulk));
+      setLastBulk(null);
+      toast.show("Cambios deshechos", undefined, { variant: "success" });
+    } catch (err) {
+      toast.show(errorMessage(err));
+    } finally {
+      refresh();
+    }
+  }, [lastBulk, refresh, toast]);
+
   const saveBulkStatus = useCallback(
     async (ids: number[], status: SubmissionStatus) => {
+      setLastBulk(null);
       try {
         await submissions.setStatusMany(ids, status);
       } finally {
@@ -441,11 +477,14 @@ export default function Evaluation() {
             onSave={saveSubmission}
             onBulkGrade={saveBulkGrade}
             onBulkStatus={saveBulkStatus}
+            onApplyChanges={applyBulkChanges}
+            lastBulk={lastBulk}
+            onUndoBulk={undoBulk}
             evalMode={evalMode}
             downloading={downloading !== null}
             onDownload={(row) => runDownloads([row])}
-            filter={filter}
-            onFilterChange={setFilter}
+            filters={filters}
+            onFiltersChange={setFilters}
             onPasteStudents={() => setPasting(true)}
             onAddStudent={() => setAddingStudent(true)}
             onEditStudent={setEditingStudent}
@@ -470,7 +509,7 @@ export default function Evaluation() {
       <PdfPreviewScreen
         evaluationId={evaluation.id}
         open={exporting}
-        filter={filter}
+        filters={filters}
         onClose={() => setExporting(false)}
       />
 

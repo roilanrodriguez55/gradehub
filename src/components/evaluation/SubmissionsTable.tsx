@@ -31,11 +31,15 @@ import type { DownloadStatus, Student, Submission, SubmissionStatus } from "../.
 import { validateGrade } from "../../lib/grade";
 import { errorMessage } from "../../lib/errorMessage";
 import { normalizeGithubUrl } from "../../lib/repoUrl";
-import { FILTERS, matchesFilter, type FilterKey } from "../../lib/submissionFilter";
+import { matchesFilter, type SubmissionFilters } from "../../lib/submissionFilter";
 import { isDelivered } from "../../lib/submissionStatus";
 import { Badge, type BadgeTone } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Dialog } from "../ui/Dialog";
+import { AddPointsDialog, BulkCommentDialog, MinMaxDialog, PenalizeLateDialog } from "./BulkActionDialogs";
+import { ImportCsvDialog } from "./ImportCsvDialog";
+import type { BulkRow, GradeChange } from "../../lib/bulkGrades";
+import { FilterChips, FiltersPanel } from "./FiltersPanel";
 import { Field } from "../ui/Field";
 import { Input } from "../ui/Input";
 import { Menu, MenuItem } from "../ui/Menu";
@@ -450,11 +454,14 @@ interface RowContextMenuProps {
   count: number;
   onGrade: () => void;
   onStatus: () => void;
+  onDialog: (kind: BulkKind) => void;
   onClose: () => void;
 }
 
+type BulkKind = "points" | "late" | "minmax" | "comment" | "import";
+
 // Menu flotante en la posicion del cursor, con el mismo estilo que Menu. Se cierra con clic fuera, Esc o al elegir una opcion.
-function RowContextMenu({ x, y, count, onGrade, onStatus, onClose }: RowContextMenuProps) {
+function RowContextMenu({ x, y, count, onGrade, onStatus, onDialog, onClose }: RowContextMenuProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
 
@@ -501,6 +508,11 @@ function RowContextMenu({ x, y, count, onGrade, onStatus, onClose }: RowContextM
     >
       <MenuItem onClick={onGrade}>Poner nota ({count})</MenuItem>
       <MenuItem onClick={onStatus}>Cambiar estado ({count})</MenuItem>
+      <MenuItem onClick={() => onDialog("points")}>Sumar o restar puntos ({count})</MenuItem>
+      <MenuItem onClick={() => onDialog("late")}>Penalizar tardias ({count})</MenuItem>
+      <MenuItem onClick={() => onDialog("minmax")}>Nota minima / limite ({count})</MenuItem>
+      <MenuItem onClick={() => onDialog("comment")}>Comentario en masa ({count})</MenuItem>
+      <MenuItem onClick={() => onDialog("import")}>Importar notas (CSV)</MenuItem>
     </div>,
     document.body,
   );
@@ -627,14 +639,19 @@ interface SubmissionsTableProps {
   // Hay una descarga en curso: las acciones de descarga por fila quedan deshabilitadas.
   downloading: boolean;
   onDownload: (row: SubmissionRow) => Promise<void>;
-  filter: FilterKey;
-  onFilterChange: (filter: FilterKey) => void;
+  filters: SubmissionFilters;
+  onFiltersChange: (filters: SubmissionFilters) => void;
   onPasteStudents: () => void;
   onAddStudent: () => void;
   onEditStudent: (student: Student) => void;
   // Acciones masivas sobre las entregas seleccionadas. Tras exito se limpia la seleccion.
   onBulkGrade: (ids: number[], grade: number | null) => Promise<void>;
   onBulkStatus: (ids: number[], status: SubmissionStatus) => Promise<void>;
+  // Aplica cambios de nota/comentario de forma atomica (applyChanges). Los errores se propagan al dialogo.
+  onApplyChanges: (changes: GradeChange[]) => Promise<void>;
+  // Ultimo cambio en masa que se puede deshacer; null oculta el boton.
+  lastBulk: GradeChange[] | null;
+  onUndoBulk: () => Promise<void>;
   evalMode?: EvalModeProps;
 }
 
@@ -647,18 +664,21 @@ export function SubmissionsTable({
   onSave,
   downloading,
   onDownload,
-  filter,
-  onFilterChange,
+  filters,
+  onFiltersChange,
   onPasteStudents,
   onAddStudent,
   onEditStudent,
   onBulkGrade,
   onBulkStatus,
+  onApplyChanges,
+  lastBulk,
+  onUndoBulk,
   evalMode,
 }: SubmissionsTableProps) {
   const [query, setQuery] = useState("");
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
-  const [bulkDialog, setBulkDialog] = useState<"grade" | "status" | null>(null);
+  const [bulkDialog, setBulkDialog] = useState<"grade" | "status" | BulkKind | null>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
   const closeContextMenu = useCallback(() => setContextMenu(null), []);
 
@@ -676,14 +696,21 @@ export function SubmissionsTable({
   // y provoca un bucle de renders que congela la pantalla.
   const visible = useMemo<TableRow[]>(() => {
     const q = normalizeText(query.trim());
+    const scale = { min: gradeMin, max: gradeMax, pass: gradePass };
     return sorted
       .map((row, index) => ({ ...row, number: index + 1 }))
       .filter(
         (row) =>
-          matchesFilter(row.submission, filter, gradePass) &&
+          matchesFilter(row.submission, filters, scale) &&
           (q === "" || normalizeText(`${row.student.first_names} ${row.student.last_names}`).includes(q)),
       );
-  }, [sorted, query, filter, gradePass]);
+  }, [sorted, query, filters, gradeMin, gradeMax, gradePass]);
+
+  // Cambiar un filtro (select, panel o chips) limpia la seleccion, como hacia el select de antes.
+  function changeFilters(next: SubmissionFilters) {
+    onFiltersChange(next);
+    setRowSelection({});
+  }
 
   const columns = useMemo(
     () => [
@@ -789,6 +816,16 @@ export function SubmissionsTable({
   // Solo cuentan las filas que hay en la tabla (visibles), porque getSelectedRowModel recorre las filas actuales.
   const selectedIds = table.getSelectedRowModel().rows.map((row) => row.original.submission.id);
   const visibleRows = table.getRowModel().rows;
+  const selectedBulkRows = table.getSelectedRowModel().rows.map(
+    (r): BulkRow => ({ id: r.original.submission.id, status: r.original.submission.status, grade: r.original.submission.grade, comment: r.original.submission.comment }),
+  );
+  const scale = { min: gradeMin, max: gradeMax };
+  const applyBulk = async (changes: GradeChange[]) => {
+    await onApplyChanges(changes);
+    setRowSelection({});
+    setBulkDialog(null);
+  };
+  const dialogProps = { rows: selectedBulkRows, scale, onApply: applyBulk, onClose: () => setBulkDialog(null) };
   const allVisibleSelected = visibleRows.length > 0 && visibleRows.every((row) => row.getIsSelected());
 
   return (
@@ -808,19 +845,7 @@ export function SubmissionsTable({
               className="pl-8"
             />
           </div>
-          <Select
-            value={filter}
-            onChange={(e) => {
-              onFilterChange(e.target.value as FilterKey);
-              setRowSelection({});
-            }}
-            aria-label="Filtrar entregas" className="w-auto! shrink-0">
-            {FILTERS.map((f) => (
-              <option key={f.key} value={f.key}>
-                {f.label}
-              </option>
-            ))}
-          </Select>
+          <FiltersPanel filters={filters} onChange={changeFilters} scale={{ min: gradeMin, max: gradeMax, pass: gradePass }} />
         </div>
         <div className="ml-auto flex shrink-0 flex-nowrap items-center gap-2">
           <span className="whitespace-nowrap text-sm text-muted tabular-nums">{selectedIds.length} seleccionados</span>
@@ -837,14 +862,25 @@ export function SubmissionsTable({
               })
             }
           >
-            {allVisibleSelected ? "Deseleccionar todos" : "Seleccionar todos"}
+            {allVisibleSelected ? "Deseleccionar todos" : `Seleccionar todos (${visibleRows.length})`}
           </Button>
+          <Button
+            onClick={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              setContextMenu({ x: rect.left, y: rect.bottom + 4 });
+            }}
+          >
+            Acciones
+          </Button>
+          {lastBulk && <Button onClick={() => void onUndoBulk()}>Deshacer ({lastBulk.length})</Button>}
           <Button onClick={onPasteStudents}>Pegar lista</Button>
           <Button variant="primary" onClick={onAddStudent}>
             + Estudiante
           </Button>
         </div>
       </div>
+
+      <FilterChips filters={filters} onChange={changeFilters} />
 
       <div className="overflow-hidden rounded-lg border border-line bg-surface">
         <table className="w-full table-fixed border-collapse text-left">
@@ -918,6 +954,16 @@ export function SubmissionsTable({
           onClose={() => setBulkDialog(null)}
         />
       )}
+      {bulkDialog === "points" && <AddPointsDialog {...dialogProps} />}
+      {bulkDialog === "late" && <PenalizeLateDialog {...dialogProps} />}
+      {bulkDialog === "minmax" && <MinMaxDialog {...dialogProps} />}
+      {bulkDialog === "comment" && <BulkCommentDialog {...dialogProps} />}
+      {bulkDialog === "import" && (
+        <ImportCsvDialog
+          {...dialogProps}
+          rows={rows.map((r) => ({ submissionId: r.submission.id, student: r.student, grade: r.submission.grade, comment: r.submission.comment }))}
+        />
+      )}
       {contextMenu && (
         <RowContextMenu
           x={contextMenu.x}
@@ -930,6 +976,10 @@ export function SubmissionsTable({
           onStatus={() => {
             closeContextMenu();
             setBulkDialog("status");
+          }}
+          onDialog={(kind) => {
+            closeContextMenu();
+            setBulkDialog(kind);
           }}
           onClose={closeContextMenu}
         />

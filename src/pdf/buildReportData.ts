@@ -1,5 +1,5 @@
 import type { Evaluation, Student, Submission } from "../db/types";
-import { FILTERS, matchesFilter, type FilterKey } from "../lib/submissionFilter";
+import { FILTERS, matchesFilter, shortcutOf, type FilterKey, type SubmissionFilters } from "../lib/submissionFilter";
 
 export type SortBy = "alfabetico" | "nota";
 
@@ -12,7 +12,8 @@ export type ReportStatus = "entregado" | "tardia" | "pendiente" | "no_entrego";
 export interface ReportInput {
   evaluation: Evaluation;
   subjectName: string;
-  // Nota maxima de la escala de la asignatura (Subject.grade_max).
+  // Nota minima y maxima de la escala de la asignatura (Subject.grade_min y grade_max).
+  gradeMin: number;
   gradeMax: number;
   // Nota minima para aprobar (Subject.grade_pass). La usan los filtros aprobados y suspensos.
   gradePass: number;
@@ -29,8 +30,17 @@ export interface ReportOptions {
   includeComments: boolean;
   includeNotDelivered: boolean;
   sortBy: SortBy;
-  filter: FilterKey;
+  filters: SubmissionFilters;
 }
+
+// Estudiante sin entrega registrada: cuenta como pendiente y sin nota.
+const SIN_ENTREGA = {
+  status: "pendiente",
+  grade: null,
+  repo_url: null,
+  download_status: "sin_descargar",
+  comment: null,
+} as const;
 
 export interface ReportRow {
   n: number;
@@ -93,8 +103,11 @@ function compareStudents(a: Student, b: Student): number {
 export function buildReportData(input: ReportInput, options: ReportOptions): ReportData {
   const submissionByStudent = new Map(input.submissions.map((s) => [s.student_id, s]));
   const carrierIds = input.carrierIds ?? new Set<number>();
-  const filtered = options.filter !== "todos";
-  const variante: ReportVariant = ESTADO_FILTERS.has(options.filter) ? "estado" : "notas";
+  // Atajo que coincide con los filtros; null = filtros personalizados (variante "notas", sin sufijo en el archivo).
+  const shortcut = shortcutOf(options.filters, input.gradePass);
+  const filtered = shortcut !== "todos";
+  const variante: ReportVariant = shortcut !== null && ESTADO_FILTERS.has(shortcut) ? "estado" : "notas";
+  const scale = { min: input.gradeMin, max: input.gradeMax, pass: input.gradePass };
 
   const rows: ReportRow[] = [];
   const pendientes: string[] = [];
@@ -108,13 +121,11 @@ export function buildReportData(input: ReportInput, options: ReportOptions): Rep
     const estado: ReportStatus = submission ? submission.status : "pendiente";
     const entregado = DELIVERED_STATUSES.has(estado);
     const arrastre = carrierIds.has(student.id);
-    // Sin entrega registrada cuenta como pendiente, y solo cumple el filtro "pendientes".
-    const cumple = submission
-      ? matchesFilter(submission, options.filter, input.gradePass)
-      : options.filter === "pendientes";
+    const cumple = matchesFilter(submission ?? SIN_ENTREGA, options.filters, scale);
     if (filtered && !cumple) continue;
     total++;
-    if (variante === "estado" || entregado) {
+    // Con filtros personalizados la tabla lista todo lo que cumple, tambien pendientes y no entregados.
+    if (variante === "estado" || entregado || shortcut === null) {
       rows.push({
         n: 0,
         nombre,
@@ -144,6 +155,7 @@ export function buildReportData(input: ReportInput, options: ReportOptions): Rep
     });
   }
   const filas = rows.map((row, i) => ({ ...row, n: i + 1 }));
+  const etiqueta = shortcut === null ? "Filtro personalizado" : (FILTERS.find((f) => f.key === shortcut)?.label ?? null);
 
   // En la variante "estado" no hay estadisticas de notas.
   const grades = variante === "notas" ? filas.flatMap((row) => (row.nota === null ? [] : [row.nota])) : [];
@@ -151,14 +163,14 @@ export function buildReportData(input: ReportInput, options: ReportOptions): Rep
     promedio: grades.length === 0 ? null : grades.reduce((sum, g) => sum + g, 0) / grades.length,
     maxima: grades.length === 0 ? null : Math.max(...grades),
     minima: grades.length === 0 ? null : Math.min(...grades),
-    entregaron: variante === "notas" ? filas.length : 0,
+    entregaron: variante === "notas" ? filas.filter((f) => DELIVERED_STATUSES.has(f.estado)).length : 0,
     total,
   };
 
   return {
     titulo: input.evaluation.topic,
     descripcion: input.evaluation.title.trim(),
-    filtroEtiqueta: filtered ? (FILTERS.find((f) => f.key === options.filter)?.label ?? null) : null,
+    filtroEtiqueta: filtered ? etiqueta : null,
     asignatura: input.subjectName,
     grupo: input.groupName,
     periodo: input.groupPeriod,
